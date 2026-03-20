@@ -1,0 +1,123 @@
+version: '3.8'
+
+services:
+  # Milvus vector database
+  milvus:
+    image: milvusdb/milvus:v2.4.6
+    container_name: myagent_milvus
+    environment:
+      COMMON_STORAGETYPE: local
+      ETCD_USE_EMBED: "true"
+      # 可选：持久化配�?
+      # COMMON_DISKINDEX_ENABLED: "true"
+    ports:
+      - "19530:19530"  # Vector database port
+      - "9091:9091"    # Metrics port
+    volumes:
+      - milvus_data:/var/lib/milvus
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9091/healthz"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    networks:
+      - myagent_network
+
+  # MyAgent FastAPI application
+  myagent:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: myagent_app
+    environment:
+      # Enable Milvus
+      USE_MILVUS: "true"
+      MILVUS_URI: "http://milvus:19530"
+      MILVUS_DB_NAME: "myagent"
+      MILVUS_COLLECTION_NAME: "chunks"
+
+      # LLM Configuration (set via .env or docker-compose.override.yml)
+      LLM_MODEL: "${LLM_MODEL:-gpt-4}"
+      LLM_API_KEY: "${LLM_API_KEY}"
+      LLM_BASE_URL: "${LLM_BASE_URL:-https://api.openai.com/v1}"
+
+      # Embedding Configuration
+      EMBEDDING_PROVIDER: "${EMBEDDING_PROVIDER:-openai}"
+      EMBEDDING_MODEL: "${EMBEDDING_MODEL:-text-embedding-3-small}"
+
+      # Python logging
+      PYTHONUNBUFFERED: "1"
+      LOG_LEVEL: "INFO"
+
+    ports:
+      - "8000:8000"
+
+    volumes:
+      # Persist workspace data
+      - ./workspace:/app/workspace
+      - ./static:/app/static  # Frontend files
+      - ./uploads:/app/workspace/uploads
+
+    depends_on:
+      milvus:
+        condition: service_healthy
+
+    networks:
+      - myagent_network
+
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+  # Optional: Milvus admin UI (Attu)
+  attu:
+    image: zilliztech/attu:latest
+    container_name: myagent_attu
+    environment:
+      MILVUS_URL: http://milvus:19530
+    ports:
+      - "8001:3000"
+    depends_on:
+      - milvus
+    networks:
+      - myagent_network
+    # 注释此段来禁用Attu
+    profiles:
+      - debug
+
+volumes:
+  milvus_data:
+    driver: local
+
+networks:
+  myagent_network:
+    driver: bridge
+
+# 使用方式:
+#
+# 1. 创建 .env 文件:
+#    LLM_MODEL=gpt-4
+#    LLM_API_KEY=sk-...
+#
+# 2. 启动所有服�?
+#    docker-compose up -d
+#
+# 3. 启动并包括调试工�?
+#    docker-compose --profile debug up -d
+#
+# 4. 查看日志:
+#    docker-compose logs -f myagent
+#    docker-compose logs -f milvus
+#
+# 5. 停止服务:
+#    docker-compose down
+#
+# 6. 访问应用:
+#    http://localhost:8000        # API and Web UI
+#    http://localhost:8001        # Milvus Attu (if enabled)
+#    http://localhost:19530/docs  # Milvus API docs
+

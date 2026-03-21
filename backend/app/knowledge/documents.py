@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import json
 import re
+import tempfile
 import zipfile
 from dataclasses import dataclass, field
 from html import unescape
@@ -154,9 +155,24 @@ class DocumentParser:
         return "\n".join(paragraphs)
 
     def _read_pdf(self, path: Path) -> str:
+        text = self._read_pdf_with_pypdf(path)
+        if text:
+            return text
+
+        text = self._read_pdf_with_ppstructure(path)
+        if text:
+            return text
+
         text = self._read_with_markitdown(path)
         if text:
             return text
+
+        raise RuntimeError(
+            f"Unable to parse PDF {path.name}. "
+            "Install pypdf for text PDFs, or install paddleocr and pymupdf for scanned PDFs."
+        )
+
+    def _read_pdf_with_pypdf(self, path: Path) -> str:
         try:
             from pypdf import PdfReader
 
@@ -167,8 +183,89 @@ class DocumentParser:
                 if page_text.strip():
                     pages.append(f"# Page {index}\n{page_text.strip()}")
             return "\n\n".join(pages)
-        except Exception as exc:
-            raise RuntimeError(f"Unable to parse PDF {path.name}. Install markitdown or pypdf.") from exc
+        except Exception:
+            return ""
+
+    def _read_pdf_with_ppstructure(self, path: Path) -> str:
+        try:
+            from paddleocr import PPStructure
+        except Exception:
+            return ""
+
+        table_engine = PPStructure(show_log=False, image_orientation=True)
+        sections: List[str] = []
+        with tempfile.TemporaryDirectory(prefix="pdf-ocr-") as temp_dir, tempfile.TemporaryDirectory(
+            prefix="pdf-pages-"
+        ) as pages_dir:
+            output_dir = Path(temp_dir)
+            page_images = self._render_pdf_pages(path, Path(pages_dir))
+            if not page_images:
+                return ""
+
+            try:
+                from paddleocr.ppstructure.utility import save_structure_res
+            except Exception:
+                save_structure_res = None
+
+            for index, image_path in enumerate(page_images, start=1):
+                result = table_engine(str(image_path)) or []
+                page_text = self._ppstructure_result_to_markdown(result).strip()
+                if not page_text:
+                    continue
+                if save_structure_res is not None:
+                    save_structure_res(result, str(output_dir), f"{path.stem}_page_{index}")
+                sections.append(f"# Page {index}\n{page_text}")
+        return "\n\n".join(sections)
+
+    def _render_pdf_pages(self, path: Path, output_dir: Path) -> List[Path]:
+        try:
+            import fitz
+        except Exception:
+            return []
+
+        image_paths: List[Path] = []
+        document = fitz.open(str(path))
+        try:
+            for index, page in enumerate(document, start=1):
+                pixmap = page.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
+                image_path = output_dir / f"{path.stem}_page_{index}.png"
+                pixmap.save(str(image_path))
+                image_paths.append(image_path)
+        finally:
+            document.close()
+        return image_paths
+
+    def _ppstructure_result_to_markdown(self, result: List[Dict[str, Any]]) -> str:
+        blocks: List[str] = []
+        for block in result:
+            block_type = str(block.get("type", "")).lower()
+            if "html" in block and block["html"]:
+                blocks.append(str(block["html"]).strip())
+                continue
+
+            if block_type == "table":
+                text = str(block.get("res", "")).strip()
+                if text:
+                    blocks.append(text)
+                continue
+
+            raw_res = block.get("res")
+            if isinstance(raw_res, list):
+                lines = []
+                for item in raw_res:
+                    if isinstance(item, dict):
+                        candidate = item.get("text")
+                        if candidate and str(candidate).strip():
+                            lines.append(str(candidate).strip())
+                if lines:
+                    blocks.append("\n".join(lines))
+                continue
+
+            if isinstance(raw_res, dict):
+                candidate = raw_res.get("text")
+                if candidate and str(candidate).strip():
+                    blocks.append(str(candidate).strip())
+        return "\n\n".join(block for block in blocks if block.strip())
 
     def _read_with_markitdown(self, path: Path) -> str:
         try:
